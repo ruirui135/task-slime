@@ -1,0 +1,1259 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>タスクスライム</title>
+<!-- PWA（ホーム画面アプリ化）。file:// で直接開いた時は manifest/SW は無視されるだけで無害。 -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#cc785c">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="タスクスライム">
+<!--
+  これは「MVP（最小の試作）」です。仕様書v2 §13 のステップ1だけを実装しています。
+  目的：スライムの“手触り”を確かめること。きれいさより、動きの気持ちよさ優先。
+  ・端の取っ手をドラッグ → 伸縮。隣の流動タスクにぶつかると隣が縮む（0で消える＝連鎖）
+  ・タスク左端の「つまみ(⋮)」をドラッグ → 移動。本体を上下になぞれば画面スクロール（つまみと指を取り合わない）
+  ・タスクをタップ → 名前・色の編集／削除
+  ・上の「↩」で取り消し（何手でも）
+  ・1ファイル完結・オフライン可。まだストックや並行・完了などは未実装（次の段階）。
+-->
+<style>
+:root{
+  --bg:#faf9f7; --surface:#ffffff; --surface-2:#f5efe9;
+  --text:#1f1b16; --text-muted:#6b6256; --text-faint:#9a9186;
+  --accent:#cc785c; --accent-hover:#b5654b; --accent-soft:#f4e8e2;
+  --border:#e8e1d8; --border-strong:#d8cfc3;
+  --ok:#3f9d6b; --warn:#caa23f; --danger:#c25b4a; --info:#5b86c2;
+  --font-sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Yu Gothic UI","Hiragino Kaku Gothic ProN","Noto Sans JP",Meiryo,sans-serif;
+  --shadow:0 1px 2px rgba(60,40,20,.06),0 6px 20px rgba(60,40,20,.05);
+  --shadow-lg:0 8px 30px rgba(60,40,20,.18);
+}
+[data-theme="dark"]{
+  --bg:#1a1714; --surface:#241f1b; --surface-2:#2e2822;
+  --text:#ece5db; --text-muted:#b3a99c; --text-faint:#7d7468;
+  --accent:#e0917a; --accent-hover:#eaa791; --accent-soft:#3a2e28;
+  --border:#3a332c; --border-strong:#4a4138;
+  --shadow:0 1px 2px rgba(0,0,0,.3),0 6px 20px rgba(0,0,0,.25);
+  --shadow-lg:0 8px 30px rgba(0,0,0,.5);
+}
+*{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+html,body{height:100%; margin:0}
+body{background:var(--bg); color:var(--text); font-family:var(--font-sans); display:flex; flex-direction:column; overflow:hidden}
+
+/* ヘッダー */
+.appbar{display:flex; align-items:center; gap:8px; padding:8px 12px; background:var(--surface); border-bottom:1px solid var(--border); box-shadow:var(--shadow); z-index:20; flex-wrap:wrap; row-gap:6px}
+.appbar .brand{font-weight:700; display:flex; align-items:center; gap:.45em; font-size:1.05rem; white-space:nowrap; flex-shrink:0}
+.appbar .brand .dot{width:11px;height:11px;border-radius:50%;background:var(--accent)}
+.appbar-grow{flex:1}
+.iconbtn{font:inherit; cursor:pointer; border:1px solid var(--border-strong); background:var(--surface); color:var(--text); padding:.4em .7em; border-radius:9px; display:inline-flex; align-items:center; gap:.35em; font-size:.9rem; transition:all .12s}
+.iconbtn:hover{border-color:var(--accent); color:var(--accent)}
+.iconbtn:disabled{opacity:.4; cursor:default}
+.iconbtn.accent{background:var(--accent); color:#fff; border-color:var(--accent)}
+.iconbtn.accent:hover{background:var(--accent-hover); color:#fff}
+select.iconbtn{padding:.4em .5em}
+
+/* ヒント帯 */
+.hint{font-size:.78rem; color:var(--text-muted); background:var(--accent-soft); border-bottom:1px solid var(--border); padding:6px 12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap}
+.hint b{color:var(--accent-hover)}
+.hint .x{margin-left:auto; cursor:pointer; border:none; background:none; color:var(--text-faint); font-size:1rem}
+
+/* タイムライン */
+#scroll{flex:1; overflow-y:auto; overflow-x:hidden; position:relative; touch-action:pan-y; background:var(--bg)}
+#content{position:relative; margin-left:54px}
+.hourline{position:absolute; left:0; right:0; border-top:1px solid var(--border); pointer-events:none}
+.hourline.half{border-top-style:dotted; opacity:.6}
+.hourlabel{position:absolute; left:-52px; width:48px; text-align:right; font-size:.72rem; color:var(--text-faint); transform:translateY(-50%); pointer-events:none; font-variant-numeric:tabular-nums}
+.nowline{position:absolute; left:-6px; right:0; height:0; border-top:2px solid var(--danger); pointer-events:none; z-index:8}
+.nowline::before{content:""; position:absolute; left:0; top:-5px; width:9px; height:9px; border-radius:50%; background:var(--danger)}
+.nowlabel{position:absolute; left:-52px; width:48px; text-align:right; font-size:.7rem; color:var(--danger); font-weight:700; transform:translateY(-50%); z-index:8; pointer-events:none}
+/* 日付の区切り線＋日付ラベル（地続き） */
+.dateline{position:absolute; left:-54px; right:0; border-top:2px solid var(--border-strong); pointer-events:none}
+.datelabel{position:absolute; left:2px; transform:translateY(-50%); background:var(--surface-2); color:var(--text-muted); font-size:.72rem; font-weight:700; padding:1px 8px; border-radius:7px; border:1px solid var(--border); z-index:6; white-space:nowrap; pointer-events:none}
+.datelabel.today{background:var(--accent); color:#fff; border-color:var(--accent)}
+.datejump{padding:.3em .4em; font-size:.8rem; max-width:7.4em}
+/* スマホ：上のバーを詰めて2段目に収める（ボタンが画面外に切れないように） */
+@media (max-width:560px){
+  .appbar{gap:5px; padding:6px 8px}
+  .appbar .brand{font-size:.95rem; flex-basis:100%}   /* タイトルは1行目を独占→操作ボタンは2行目に整列 */
+  .appbar-grow{display:none}
+  .iconbtn{padding:.35em .5em; font-size:.82rem; border-radius:8px}
+  .datejump{max-width:6.8em; font-size:.76rem}
+}
+
+/* タスク（スライム） */
+.task{position:absolute; left:4px; right:8px; border-radius:13px; background:var(--tc,#cc785c);
+  background-image:linear-gradient(180deg, rgba(255,255,255,.22), rgba(255,255,255,0) 42%, rgba(0,0,0,.10));
+  color:#fff; overflow:hidden; box-shadow:var(--shadow); cursor:default; user-select:none; transform-origin:top center;
+  border:1.5px solid rgba(255,255,255,.22); touch-action:pan-y;
+  transition:top .14s cubic-bezier(.22,1,.36,1), height .14s cubic-bezier(.22,1,.36,1), opacity .18s ease, box-shadow .12s, transform .12s}
+.task.notrans{transition:none}                 /* ドラッグ中の本人＝即時追従 */
+.task.spawn{animation:spawnIn .2s ease}
+@keyframes spawnIn{from{opacity:0; transform:scale(.92)} to{opacity:1; transform:none}}
+.task .name{position:absolute; left:34px; right:52px; top:50%; transform:translateY(-50%); font-size:.86rem; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-shadow:0 1px 2px rgba(0,0,0,.18); pointer-events:none}
+.task .dur{position:absolute; right:8px; top:50%; transform:translateY(-50%); text-align:right; font-size:.68rem; opacity:.92; pointer-events:none; font-variant-numeric:tabular-nums}
+.task.short .name{font-size:.74rem}
+.task.lifted{cursor:grabbing; box-shadow:var(--shadow-lg); opacity:.96; z-index:30; transform:scale(1.02)}
+/* 明るい色のタスクは黒文字に（自動コントラスト） */
+.task.lighttask{color:#23201c}
+.task.lighttask .name{text-shadow:0 1px 1px rgba(255,255,255,.3)}
+.task.lighttask .dur{color:#23201c}
+.task.lighttask .movegrip{background:rgba(0,0,0,.10); border-right-color:rgba(0,0,0,.12)}
+.task.lighttask .movegrip i{background:rgba(0,0,0,.5)}
+.task.lighttask .handle .grip{background:rgba(0,0,0,.4)}
+/* 分裂タスクの「続き」を示す破線エッジ（同色＋破線で1タスクと分かる） */
+.task.cuttop{border-top:2px dashed rgba(255,255,255,.8)}
+.task.cutbot{border-bottom:2px dashed rgba(255,255,255,.8)}
+.task.lighttask.cuttop{border-top-color:rgba(0,0,0,.5)}
+.task.lighttask.cutbot{border-bottom-color:rgba(0,0,0,.5)}
+/* 固定タスク＝壁：斜めストライプ＋しっかりした枠 */
+.task.fixedtask{background-image:repeating-linear-gradient(45deg, rgba(255,255,255,.16) 0 5px, rgba(255,255,255,0) 5px 11px); border:2px solid rgba(255,255,255,.62)}
+.task.fixedtask.lighttask{border-color:rgba(0,0,0,.42)}
+/* 並行レーン：並行タスクがある時だけ本体を細くして右に空ける */
+.parallelmode .task{right:86px}
+.child{position:absolute; border-radius:9px; background:var(--tc,#888); color:#fff; overflow:hidden; box-shadow:var(--shadow); z-index:4; cursor:pointer; touch-action:pan-y;
+  border:1.5px dashed rgba(255,255,255,.75); background-image:linear-gradient(180deg, rgba(255,255,255,.18), rgba(255,255,255,0) 55%)}
+.child.clight{color:#23201c; border-color:rgba(0,0,0,.42)}
+.child .cname{position:absolute; left:5px; right:4px; top:3px; font-size:.71rem; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; text-shadow:0 1px 2px rgba(0,0,0,.18)}
+.child.clight .cname{text-shadow:none}
+.child .cdur{position:absolute; left:5px; bottom:2px; font-size:.6rem; opacity:.9; pointer-events:none; font-variant-numeric:tabular-nums}
+.para-chip{font:inherit; cursor:pointer; border:1.5px solid rgba(255,255,255,.3); background:var(--cc,#888); color:#fff; font-size:.78rem; font-weight:600; padding:.3em .6em; border-radius:999px; margin:0 4px 0 0; box-shadow:var(--shadow)}
+/* 移動つまみ（左端をドラッグで移動） */
+.movegrip{position:absolute; left:0; top:0; bottom:0; width:28px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; background:rgba(0,0,0,.12); border-right:1px solid rgba(255,255,255,.2); cursor:grab; touch-action:none; z-index:6}
+.movegrip i{width:12px; height:2.5px; border-radius:2px; background:rgba(255,255,255,.92)}
+.task.lifted .movegrip{cursor:grabbing}
+/* 端の取っ手（つかむと伸縮） */
+/* 伸縮ノブ：右端の小さな取っ手だけ。中央〜左はスクロールできる（誤伸縮を防ぐ） */
+.handle{position:absolute; right:5px; width:42px; height:19px; display:flex; align-items:center; justify-content:center; touch-action:none; z-index:5}
+.handle.top{top:-1px} .handle.bottom{bottom:-1px}
+.task.short .handle{display:none}   /* 低いタスクは取っ手を隠す（本体タップで編集／±ボタンで伸縮） */
+.handle .grip{width:24px; height:5px; border-radius:3px; background:rgba(255,255,255,.92); box-shadow:0 0 0 1px rgba(0,0,0,.12)}
+.handle.top{cursor:ns-resize} .handle.bottom{cursor:ns-resize}
+
+/* ドロップ前プレビュー（消える予定の点滅） */
+.task.willcollapse{animation:blink .5s infinite}
+@keyframes blink{50%{opacity:.35}}
+
+/* 編集シート */
+.sheet{position:fixed; left:0; right:0; bottom:0; background:var(--surface); border-top:1px solid var(--border); box-shadow:0 -8px 30px rgba(60,40,20,.18); padding:14px 16px calc(14px + env(safe-area-inset-bottom)); z-index:50; transform:translateY(110%); transition:transform .18s ease}
+.sheet.open{transform:none}
+.sheet h3{margin:.1em 0 .5em; font-size:1rem}
+.sheet .row{display:flex; gap:8px; align-items:center; margin:8px 0; flex-wrap:wrap}
+.sheet input[type=text]{flex:1; min-width:120px; font:inherit; padding:.5em .7em; border:1px solid var(--border-strong); border-radius:8px; background:var(--bg); color:var(--text)}
+.swatch{width:26px; height:26px; border-radius:50%; border:2px solid transparent; cursor:pointer}
+.swatch.sel{border-color:var(--text)}
+.sheet .danger{color:#fff; background:var(--danger); border-color:var(--danger)}
+.sheet .danger:hover{filter:brightness(1.05); color:#fff}
+.sheet .spacer{flex:1}
+
+/* ストックの棚 */
+#stockTray{flex:0 0 auto; display:flex; align-items:center; gap:10px; padding:7px 10px calc(7px + env(safe-area-inset-bottom)); border-top:1px solid var(--border); background:var(--surface); box-shadow:0 -2px 8px rgba(60,40,20,.05)}
+.tray-tabs{display:flex; flex-direction:column; gap:3px; flex-shrink:0}
+.tray-tab{font:inherit; font-size:.7rem; font-weight:700; padding:3px 8px; border:1px solid var(--border); background:var(--surface-2); color:var(--text-muted); border-radius:7px; cursor:pointer; white-space:nowrap}
+.tray-tab.active{background:var(--accent); color:#fff; border-color:var(--accent)}
+#trayChips{display:flex; gap:7px; overflow-x:auto; flex:1; padding:3px 0; min-height:38px; align-items:center}
+.chip{flex:0 0 auto; display:flex; align-items:center; gap:7px; padding:7px 12px; border-radius:999px; background:var(--cc,#cc785c);
+  background-image:linear-gradient(180deg, rgba(255,255,255,.2), rgba(255,255,255,0) 60%); color:#fff; font-size:.84rem; font-weight:600;
+  cursor:pointer; border:1.5px solid rgba(255,255,255,.25); box-shadow:var(--shadow); white-space:nowrap; font-family:inherit; touch-action:pan-x}
+.chip .t{font-size:.72rem; opacity:.92; font-weight:500; font-variant-numeric:tabular-nums}
+.chip.light{color:#23201c}
+.chip:active{transform:scale(.95)}
+.chip-x{margin-left:1px; font-size:.66rem; opacity:.65; padding:1px 4px; border-radius:50%; line-height:1}
+.chip-x:hover{opacity:1; background:rgba(255,255,255,.28)}
+.chip.light .chip-x:hover{background:rgba(0,0,0,.12)}
+.stock-empty{font-size:.76rem; color:var(--text-faint)}
+/* 編集パネルの長さ調整 */
+.len-label{font-size:.82rem; color:var(--text-muted)}
+#lenH,#lenM{width:3.4em; font:inherit; padding:.35em .3em; border:1px solid var(--border-strong); border-radius:7px; background:var(--bg); color:var(--text); text-align:center}
+.iconbtn.sel-type{background:var(--accent); color:#fff; border-color:var(--accent)}
+/* バックアップシート */
+.backup-note{font-size:.85rem; color:var(--text-muted); margin:.1em 0 .7em}
+.backup-note.overdue{color:var(--warn); font-weight:700}
+.backup-hint{font-size:.76rem; color:var(--text-faint); line-height:1.65; margin:.6em 0}
+/* トースト */
+#toast{position:fixed; left:50%; bottom:78px; transform:translateX(-50%) translateY(20px); background:var(--text); color:var(--bg); padding:.5em .9em; border-radius:999px; font-size:.82rem; opacity:0; pointer-events:none; transition:all .2s; z-index:60; box-shadow:var(--shadow-lg)}
+#toast.show{opacity:.95; transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+
+<div class="appbar">
+  <span class="brand"><span class="dot"></span>タスクスライム</span>
+  <span class="appbar-grow"></span>
+  <input type="date" id="dateJump" class="iconbtn datejump" title="日付へジャンプ">
+  <button class="iconbtn" id="todayBtn" title="今日へ">今日</button>
+  <button class="iconbtn" id="undoBtn" title="取り消し">↩</button>
+  <select class="iconbtn" id="zoomSel" title="表示する時間幅（設定）">
+    <option value="3">3時間</option>
+    <option value="6" selected>6時間</option>
+    <option value="12">12時間</option>
+  </select>
+  <button class="iconbtn" id="backupBtn" title="バックアップ（書き出し/取り込み）">💾</button>
+  <button class="iconbtn" id="themeBtn" title="ダーク/ライト">🌙</button>
+  <button class="iconbtn accent" id="addBtn">＋ 置く</button>
+</div>
+
+<div class="hint" id="hint">
+  <span>⋮ <b>左のつまみ</b>をドラッグで移動</span>
+  <span>👆 <b>右の上下ノブ</b>をドラッグで伸縮（隣を押すと縮む）</span>
+  <span>📜 本体を<b>なぞればスクロール</b></span>
+  <span>✏️ <b>タップ</b>で編集</span>
+  <button class="x" id="hintX" title="閉じる">×</button>
+</div>
+
+<div id="scroll">
+  <div id="content"></div>
+</div>
+
+<!-- ストックの棚（潰れた／送ったタスクの受け皿） -->
+<div id="stockTray">
+  <div class="tray-tabs">
+    <button class="tray-tab active" id="tabStock">ストック</button>
+    <button class="tray-tab" id="tabTpl">テンプレ</button>
+  </div>
+  <div id="trayChips"></div>
+</div>
+
+<!-- 編集シート -->
+<div class="sheet" id="sheet">
+  <h3>タスクを編集</h3>
+  <div class="row"><input type="text" id="nameInput" placeholder="名前"></div>
+  <div class="row" id="typeRow">
+    <span class="len-label">種類</span>
+    <button class="iconbtn" id="typeFluid">流動</button>
+    <button class="iconbtn" id="typeFixed">🔒 固定</button>
+  </div>
+  <div class="row" id="colorRow"></div>
+  <div class="row" id="lenRow">
+    <span class="len-label">長さ</span>
+    <input type="number" id="lenH" min="0" max="23" inputmode="numeric"><span class="len-label">時間</span>
+    <input type="number" id="lenM" min="0" max="55" step="5" inputmode="numeric"><span class="len-label">分</span>
+    <button class="iconbtn" id="lenMinus">−5</button>
+    <button class="iconbtn" id="lenPlus">＋5</button>
+  </div>
+  <div class="row" id="paraRow">
+    <span class="len-label">並行</span>
+    <span id="paraChips"></span>
+    <button class="iconbtn" id="addPara">♪ 追加</button>
+  </div>
+  <div class="row" id="mergeRow" style="display:none"></div>
+  <div class="row">
+    <button class="iconbtn danger" id="delBtn">🗑 削除</button>
+    <button class="iconbtn" id="toStockBtn">⬇ ストックへ</button>
+    <button class="iconbtn" id="toTplBtn">⭐ テンプレに</button>
+    <span class="spacer"></span>
+    <button class="iconbtn" id="closeSheet">閉じる</button>
+  </div>
+</div>
+
+<!-- 並行タスクの編集シート -->
+<div class="sheet" id="childSheet">
+  <h3>♪ 並行タスク</h3>
+  <div class="row"><input type="text" id="cNameInput" placeholder="名前"></div>
+  <div class="row" id="cColorRow"></div>
+  <div class="row">
+    <span class="len-label">長さ</span>
+    <input type="number" id="cLenH" min="0" max="23" inputmode="numeric"><span class="len-label">時間</span>
+    <input type="number" id="cLenM" min="0" max="55" step="5" inputmode="numeric"><span class="len-label">分</span>
+    <button class="iconbtn" id="cLenMinus">−5</button>
+    <button class="iconbtn" id="cLenPlus">＋5</button>
+  </div>
+  <div class="row">
+    <button class="iconbtn danger" id="cDelBtn">🗑 削除</button>
+    <span class="spacer"></span>
+    <button class="iconbtn" id="cCloseSheet">閉じる</button>
+  </div>
+</div>
+
+<!-- バックアップ（書き出し/取り込み）シート -->
+<div class="sheet" id="backupSheet">
+  <h3>💾 バックアップ</h3>
+  <p class="backup-note" id="backupStatus">前回のバックアップ：—</p>
+  <div class="row">
+    <button class="iconbtn accent" id="exportBtn">⬇ 書き出し（保存）</button>
+    <button class="iconbtn" id="importBtn">⬆ 取り込み（復元）</button>
+  </div>
+  <p class="backup-hint">「書き出し」で全データを1つのJSONファイルに保存します。機種変・故障に備えて、ときどきクラウド（Google Drive など）に置いておくと安心。「取り込み」でそのファイルから復元できます（<b>今のデータは置き換わります／↩で元に戻せます</b>）。</p>
+  <div class="row">
+    <span class="spacer"></span>
+    <button class="iconbtn" id="closeBackup">閉じる</button>
+  </div>
+</div>
+<input type="file" id="importFile" accept="application/json,.json" style="display:none">
+
+<div id="toast"></div>
+
+<script>
+(function(){
+  "use strict";
+
+  // ====== 設定値 ======
+  var SNAP = 5;            // 5分スナップ
+  var MIN_DUR = 5;         // タスクの最小の長さ（分）
+  var MIN_PER_DAY = 24*60; // 1日 = 1440分
+  // 地続き：前後の保持日数。時刻は「基準日0:00からの通算分」で持つ。
+  var PAST_DAYS = 30, FUTURE_DAYS = 30;
+  var DAYS = PAST_DAYS + 1 + FUTURE_DAYS;          // 今日を含む計61日
+  var TODAY_OFFSET = PAST_DAYS * MIN_PER_DAY;       // 今日0:00の絶対分
+  var TOTAL_MIN = DAYS * MIN_PER_DAY;               // 全体の分数（タイムラインの下限〜上限）
+  var _today = new Date();
+  var BASE_DATE = new Date(_today.getFullYear(), _today.getMonth(), _today.getDate() - PAST_DAYS); // 一番上の日付の0:00
+  var WD = ['日','月','火','水','木','金','土'];
+  function dayDate(d){ return new Date(BASE_DATE.getFullYear(), BASE_DATE.getMonth(), BASE_DATE.getDate()+d); }
+  function dateLabel(d){ var dt=dayDate(d); return (dt.getMonth()+1)+'/'+dt.getDate()+'（'+WD[dt.getDay()]+'）'; }
+  var COLORS = ["#e0866b","#6f9bd1","#79bb8c","#e3b65c","#ab8fd6","#dd8a8a","#57b3aa","#c98fb8"];
+  var viewHours = 6;       // 既定6時間（設定で変更可）
+  var hourHeight = 100;    // 1時間の高さ(px)。recompute()で再計算
+  var pxPerMin = hourHeight/60;
+
+  // ====== データ（流動タスクのみ。startとdurは分） ======
+  var uid = 1;
+  function mk(start,dur,name,color){ return {id:uid++, start:start, dur:dur, name:name, color:color, fixed:false}; }
+  var tasks = [
+    mk(TODAY_OFFSET+ 9*60,  60, "朝の準備", COLORS[0]),
+    mk(TODAY_OFFSET+10*60,  60, "勉強",     COLORS[1]),
+    mk(TODAY_OFFSET+11*60,  30, "メール",   COLORS[3]),
+    mk(TODAY_OFFSET+13*60,  90, "買い物",   COLORS[2])
+  ];
+  tasks.push(Object.assign(mk(TODAY_OFFSET+12*60, 60, "昼食", COLORS[5]), {fixed:true})); // 固定タスク（壁）の例
+
+  // ストック：潰れた／送ったタスクの受け皿。{id,name,color,total}。同じ名前＋色は合算（合流）。
+  var stock = [];
+  function toStock(name, color, minutes){
+    if(minutes<=0) return;
+    for(var i=0;i<stock.length;i++){ if(stock[i].name===name && stock[i].color===color){ stock[i].total+=minutes; return; } }
+    stock.push({id:uid++, name:name, color:color, total:minutes});
+  }
+
+  // よく使うテンプレート（消費されない・再利用）。{id,name,color,fixed,dur}
+  var trayMode='stock';   // 下の棚の表示：'stock' | 'tpl'
+  var templates = [
+    {name:'睡眠',dur:420},{name:'食事',dur:30},{name:'移動',dur:30},{name:'風呂',dur:30},
+    {name:'歯磨き',dur:5},{name:'身だしなみ',dur:15},{name:'起床・身支度',dur:30},{name:'就寝準備',dur:20},
+    {name:'仮眠',dur:30},{name:'掃除',dur:30},{name:'洗濯',dur:30},{name:'料理',dur:45},
+    {name:'買い物',dur:60},{name:'運動・ウォーキング',dur:45},{name:'勉強・読書',dur:60},
+    {name:'趣味',dur:60},{name:'休憩・自由時間',dur:30}
+  ].map(function(t,i){ t.id=uid++; t.color=COLORS[i%COLORS.length]; t.fixed=false; return t; });
+
+  // ====== 取り消し（Undo）：操作前にスナップショットを積む ======
+  var history = [];
+  function snapshot(){ return JSON.stringify({t:tasks, s:stock, tp:templates}); }
+  function pushHistory(){ history.push(snapshot()); if(history.length>200) history.shift(); updateUndo(); }
+  function undo(){ if(!history.length) return; var o=JSON.parse(history.pop()); tasks=o.t; stock=o.s; if(o.tp)templates=o.tp; render(); renderStock(); updateUndo(); toast("取り消しました"); }
+  function updateUndo(){ document.getElementById('undoBtn').disabled = history.length===0; }
+
+  // ====== 永続化（localStorage に自動保存）======
+  // localStorage = ブラウザがこの端末（このアプリ）専用に、文字列のメモを残しておける箱。
+  //   閉じても消えない＝次に開いた時に読み戻せる。ログイン不要・オフラインでも使える。
+  //
+  // ★このアプリ特有の“ひと工夫”★
+  //   タスクの時刻 start は「基準日 0:00 からの通算分」で持っている。
+  //   その基準日 BASE_DATE は “今日−30日” なので、日付が変わると毎日 1 日ぶんズレる。
+  //   素の start をそのまま保存して翌日開くと、全タスクが 1 日後ろにずれてしまう。
+  //   →対策：保存時は「本物の時刻（1970年からの通算分＝epoch分）」に直して残し、
+  //     読込時に“その日の基準”へ戻す。これで何日後に開いても正しい日付に並ぶ。
+  var STORE_KEY = 'slime-data';      // この箱の名札（テーマ設定 'slime-theme' とは別物）
+  var STORE_VERSION = 1;             // 保存形式の版。将来形を変えても古いデータを壊さず読むための目印
+  var saveTimer = null;
+  var persistReady = false;          // 起動が完全に済むまで保存しない（ただ開いただけで保存を走らせない＝事故防止）
+  var _saveWarned = false;           // 保存失敗の通知は1回だけ
+  var lastImportDropped = 0;         // 直近の applyState で「窓の外」として捨てたタスク数（取り込み時の警告用）
+  function baseEpochMin(){ return Math.round(BASE_DATE.getTime()/60000); }  // 基準日0:00の“本物の分”
+  function toEpochMin(start){ return baseEpochMin() + start; }   // 通算分 → 本物の分（保存用）
+  function fromEpochMin(em){ return em - baseEpochMin(); }       // 本物の分 → その日の通算分（復元用）
+
+  // 今の状態を、保存用の素直なオブジェクトに変換（JSON書き出し＝将来のバックアップにも使える形）
+  function serializeState(){
+    return {
+      version: STORE_VERSION,
+      savedAt: Date.now(),
+      tasks: tasks.map(function(o){
+        var s = { id:o.id, startEpochMin:toEpochMin(o.start), dur:o.dur, name:o.name, color:o.color, fixed:!!o.fixed };
+        if(o.gid) s.gid = o.gid;                              // 割れた区画の印（あれば残す）
+        if(o.children && o.children.length){                 // 並行タスク（あれば残す）
+          s.children = o.children.map(function(k){ return { id:k.id, name:k.name, color:k.color, dur:k.dur }; });
+        }
+        return s;
+      }),
+      stock: stock.map(function(s){ return { id:s.id, name:s.name, color:s.color, total:s.total }; }),
+      templates: templates.map(function(p){ return { id:p.id, name:p.name, color:p.color, fixed:!!p.fixed, dur:p.dur }; })
+    };
+  }
+  function saveState(){
+    try{ localStorage.setItem(STORE_KEY, JSON.stringify(serializeState())); }
+    catch(e){ if(!_saveWarned){ _saveWarned=true; try{ console.warn('slime save failed', e); toast('保存できませんでした（端末の空き容量や設定をご確認ください）'); }catch(e2){} } } // 失敗は1回だけ知らせる（黙って消えない）
+  }
+  // 連続操作（ドラッグ中など render が何度も走る）を 1 回の書き込みにまとめる（=デバウンス）。
+  // persistReady が立つまで（＝起動完了まで）は保存しない：ただ開いただけ／復元直後の自動描画で
+  // 古い保存を上書きしない＝何週間も開かず日付がずれてタスクが窓外に落ちた時に“消し込み”を防ぐ。
+  function scheduleSave(){ if(!persistReady) return; if(saveTimer) clearTimeout(saveTimer); saveTimer = setTimeout(function(){ saveTimer=null; saveState(); }, 400); }
+  // 保留中の保存を“今すぐ”書き出す（タブを閉じる/アプリを背面に回す時に最後の操作を取りこぼさない）。
+  // 保留が無ければ何もしない＝ただ開いて閉じただけでは保存しない（上の事故防止と両立）。
+  function flushSave(){ if(saveTimer){ clearTimeout(saveTimer); saveTimer=null; saveState(); } }
+
+  // 壊れた値に強い読み込み（型が違えば既定値で埋める。1件おかしくても全体は生かす）
+  function _num(v, d){ return (typeof v==='number' && isFinite(v)) ? v : d; }
+  function _str(v, d){ return (typeof v==='string' && v) ? v : d; }
+  function loadState(){
+    var raw; try{ raw = localStorage.getItem(STORE_KEY); }catch(e){ return false; }
+    if(!raw) return false;                                   // 初回起動など、保存が無い
+    var data; try{ data = JSON.parse(raw); }
+    catch(e){ try{ localStorage.setItem(STORE_KEY+'-corrupt', raw); }catch(e2){} return false; } // 壊れて読めない→退避して既定で起動
+    return applyState(data);                                 // 検証＆反映は共通化（JSON取り込みでも再利用）
+  }
+  // 保存オブジェクト data を検証して状態に反映（loadState＝自動復元 と JSON取り込み で共通利用）
+  function applyState(data){
+    if(!data || typeof data!=='object') return false;
+    var dropped = 0;                                          // 窓の外で捨てたタスク数（取り込み時に知らせる）
+
+    // --- タスク ---
+    var T = [];
+    (Array.isArray(data.tasks)?data.tasks:[]).forEach(function(o){
+      if(!o || typeof o!=='object') return;
+      var em = _num(o.startEpochMin, null); if(em===null) return;       // 時刻が壊れている→その1件は捨てる
+      var start = snap(fromEpochMin(em));
+      var dur = Math.max(MIN_DUR, snap(_num(o.dur, MIN_DUR)));
+      if(start + dur <= 0 || start >= TOTAL_MIN){ dropped++; return; } // 今日±30日の窓の外（古すぎ/先すぎ）→捨てる
+      // 端で少しはみ出す時：上端は「頭を削る」（下端＝隣との位置を保つので重なりを作らない）／下端は寄せる
+      if(start < 0){ dur += start; start = 0; if(dur < MIN_DUR){ dropped++; return; } }
+      else if(start > TOTAL_MIN - dur){ start = TOTAL_MIN - dur; }
+      var nt = { id:_num(o.id, uid++), start:start, dur:dur, name:_str(o.name,'タスク'), color:_str(o.color, COLORS[0]), fixed:!!o.fixed };
+      if(o.gid!=null) nt.gid = o.gid;
+      if(Array.isArray(o.children) && o.children.length){
+        nt.children = o.children.slice(0,2).map(function(k){
+          return { id:_num(k&&k.id, uid++), name:_str(k&&k.name,'並行'), color:_str(k&&k.color, COLORS[4]), dur:Math.max(MIN_DUR, snap(_num(k&&k.dur, MIN_DUR))) };
+        });
+      }
+      T.push(nt);
+    });
+    // --- ストック ---
+    var S = [];
+    (Array.isArray(data.stock)?data.stock:[]).forEach(function(s){
+      if(!s || typeof s!=='object') return;
+      var total = snap(_num(s.total, 0)); if(total<=0) return;
+      S.push({ id:_num(s.id, uid++), name:_str(s.name,'タスク'), color:_str(s.color, COLORS[0]), total:total });
+    });
+    // --- テンプレ ---
+    var P = [];
+    (Array.isArray(data.templates)?data.templates:[]).forEach(function(p){
+      if(!p || typeof p!=='object') return;
+      P.push({ id:_num(p.id, uid++), name:_str(p.name,'テンプレ'), color:_str(p.color, COLORS[0]), fixed:!!p.fixed, dur:Math.max(MIN_DUR, snap(_num(p.dur, 30))) });
+    });
+
+    tasks = T; stock = S;
+    // テンプレ：保存に templates キーがあれば（空配列でも）尊重する＝全部消したのを守る。
+    // キー自体が無い古い保存のときだけ既定の一覧を残す。
+    if(Array.isArray(data.templates)) templates = P;
+
+    // 既存IDの最大より uid を進め、新規作成のIDが衝突しないようにする
+    var maxId = 0; function _bump(id){ if(typeof id==='number' && id>maxId) maxId=id; }
+    tasks.forEach(function(t){ _bump(t.id); if(typeof t.gid==='number')_bump(t.gid); (t.children||[]).forEach(function(k){_bump(k.id);}); });
+    stock.forEach(function(s){ _bump(s.id); });
+    templates.forEach(function(p){ _bump(p.id); });
+    if(maxId >= uid) uid = maxId + 1;
+
+    mergeAdjacent();                                         // 念のため隣接区画を整える
+    lastImportDropped = dropped;                             // 取り込み時の「N件は範囲外」警告に使う
+    return true;
+  }
+
+  // ====== 補助 ======
+  function snap(m){ return Math.round(m/SNAP)*SNAP; }
+  function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+  function sortTasks(){ tasks.sort(function(a,b){ return a.start-b.start; }); }
+  function fmt(min){ var t=((min%MIN_PER_DAY)+MIN_PER_DAY)%MIN_PER_DAY; var h=Math.floor(t/60), m=Math.round(t%60); return (h<10?'0':'')+h+':'+(m<10?'0':'')+m; }
+  function durLabel(min){ var h=Math.floor(min/60), m=min%60; return (h?h+'時間':'')+(m?m+'分':(h?'':'0分')); }
+  // 色の明るさを測って、明るい色なら黒文字にする（自動コントラスト）
+  function _lin(x){ x/=255; return x<=0.03928? x/12.92 : Math.pow((x+0.055)/1.055,2.4); }
+  function luminance(hex){ var c=hex.replace('#',''); return 0.2126*_lin(parseInt(c.substr(0,2),16))+0.7152*_lin(parseInt(c.substr(2,2),16))+0.0722*_lin(parseInt(c.substr(4,2),16)); }
+  function darkText(hex){ return luminance(hex) > 0.5; }
+
+  var scrollEl = document.getElementById('scroll');
+  var content  = document.getElementById('content');
+
+  // ====== 押し合いエンジン ======
+  // 下の取っ手を動かす：tの下端を newBottom にし、下の流動タスクを押し込む（隣は上端が押され縮む／0で消える＝連鎖）
+  function resizeBottom(t, newBottom){
+    newBottom = snap(newBottom);
+    var minBottom = t.start + MIN_DUR;
+    if(newBottom < minBottom) newBottom = minBottom;
+    if(newBottom > TOTAL_MIN)  newBottom = TOTAL_MIN;
+    t.dur = newBottom - t.start;
+    var boundary = t.start + t.dur;
+    sortTasks();
+    var i = tasks.indexOf(t);
+    var j = i+1;
+    while(j < tasks.length){
+      var b = tasks[j], bBottom = b.start + b.dur;
+      if(b.fixed){ if(boundary > b.start){ t.dur = b.start - t.start; } break; }  // 固定の壁＝越えない（手前で止まる）
+      if(sameTask(t,b) && boundary >= b.start){                // 同じタスクに達した → 結合（吸収）
+        var edge = Math.max(boundary, bBottom);                // 相方の外端まで取り込む
+        tasks.splice(j,1); t.dur = edge - t.start; boundary = edge; continue;
+      }
+      if(boundary <= b.start) break;                           // 空きに到達 → 終了
+      if(boundary >= bBottom){ toStock(b.name,b.color,b.dur); tasks.splice(j,1); continue; }  // 別タスクを丸ごと潰した → ストックへ（連鎖）
+      var lostB=boundary-b.start; if(lostB>0) toStock(b.name,b.color,lostB); // この回で新たに縮んだ分をストックへ
+      b.start = boundary; b.dur = bBottom - boundary; break;   // 一部だけ縮む（下端は固定）→ 終了
+    }
+    mergeAdjacent();
+  }
+  // 上の取っ手を動かす：tの上端を newTop にし、上の流動タスクを押し上げる
+  function resizeTop(t, newTop){
+    newTop = snap(newTop);
+    var bottom = t.start + t.dur;
+    var maxTop = bottom - MIN_DUR;
+    if(newTop > maxTop) newTop = maxTop;
+    if(newTop < 0) newTop = 0;
+    t.start = newTop; t.dur = bottom - newTop;
+    var boundary = t.start;
+    sortTasks();
+    var i = tasks.indexOf(t);
+    var j = i-1;
+    while(j >= 0){
+      var a = tasks[j], aBottom = a.start + a.dur;
+      if(a.fixed){ if(boundary < aBottom){ var cb=t.start+t.dur; t.start=aBottom; t.dur=cb-aBottom; } break; }  // 固定の壁＝越えない
+      if(sameTask(t,a) && boundary <= aBottom){                 // 同じタスクに達した → 結合（吸収）
+        var curBottom = t.start + t.dur;
+        var edge = Math.min(boundary, a.start);                 // 相方の外端まで取り込む
+        tasks.splice(j,1); j--; t.start = edge; t.dur = curBottom - edge; boundary = edge; continue;
+      }
+      if(boundary >= aBottom) break;                            // 空きに到達 → 終了
+      if(boundary <= a.start){ toStock(a.name,a.color,a.dur); tasks.splice(j,1); j--; continue; } // 別タスクを丸ごと潰した → ストックへ（連鎖）
+      var lostA=(a.start+a.dur)-boundary; if(lostA>0) toStock(a.name,a.color,lostA); // この回で新たに縮んだ分をストックへ
+      a.dur = boundary - a.start; break;                        // 一部だけ縮む（上端は固定）→ 終了
+    }
+    mergeAdjacent();
+  }
+  // 重なった「流動」タスク1件ずつを解決（固定タスク＝壁には触れない）。tの占有[t.start,t.end]を前提。
+  //  丸ごと覆う→消す（ストック）／ tを内包→分裂 ／ 端が重なる→その分だけ縮む（ストック）
+  function resolveFluidOverlaps(t){
+    var xs = t.start, xe = t.start + t.dur;
+    var others = tasks.slice();
+    for(var k=0; k<others.length; k++){
+      var o = others[k]; if(o===t || o.fixed) continue;     // 固定は壁＝押さない
+      var os = o.start, oe = o.start + o.dur;
+      if(oe <= xs || os >= xe) continue;
+      if(xs <= os && oe <= xe){                              // 丸ごと覆う → ストックへ
+        toStock(o.name, o.color, o.dur);
+        var idx = tasks.indexOf(o); if(idx>=0) tasks.splice(idx,1);
+        continue;
+      }
+      if(os < xs && xe < oe){                                // 内包 → 前後2区画へ分裂
+        var gid = o.gid || o.id; o.gid = gid;
+        var below = mk(xe, oe - xe, o.name, o.color); below.gid = gid;
+        o.dur = xs - os; toStock(o.name, o.color, xe - xs); tasks.push(below);
+        continue;
+      }
+      if(os < xs){ toStock(o.name,o.color, oe - xs); o.dur = xs - os; }
+      else        { toStock(o.name,o.color, xe - os); o.start = xe; o.dur = oe - xe; }
+    }
+  }
+  function overlapsAnyFixed(t){
+    var xs=t.start, xe=t.start+t.dur;
+    return tasks.some(function(o){ return o.fixed && o!==t && o.start<xe && (o.start+o.dur)>xs; });
+  }
+  // 流動タスクtを「固定の壁を避けて」配置＝染み出し（分裂）。各区画は流動を押し合う。
+  function seepFluid(t){
+    var L=t.dur, name=t.name, color=t.color, startAt=t.start, kids=t.children;
+    var ti=tasks.indexOf(t); if(ti>=0) tasks.splice(ti,1);
+    var walls=tasks.filter(function(x){return x.fixed;}).sort(function(a,b){return a.start-b.start;});
+    var segs=[], cur=clamp(startAt,0,TOTAL_MIN), rem=L, guard=0;
+    while(rem>0 && cur<TOTAL_MIN && guard++<400){
+      var inside=null, i; for(i=0;i<walls.length;i++){ var w=walls[i]; if(w.start<=cur && (w.start+w.dur)>cur){ inside=w; break; } }
+      if(inside){ cur=inside.start+inside.dur; continue; }       // 壁の中なら壁の先へ
+      var nw=null; for(i=0;i<walls.length;i++){ if(walls[i].start>cur){ nw=walls[i]; break; } }
+      var segEnd = nw ? Math.min(cur+rem, nw.start) : Math.min(cur+rem, TOTAL_MIN);
+      var segLen=segEnd-cur;
+      if(segLen>0){ segs.push({start:cur,dur:segLen}); rem-=segLen; cur=segEnd; }
+      if(nw && cur===nw.start){ cur=nw.start+nw.dur; } else if(!nw){ break; }  // 壁に達したら染み出して先へ
+    }
+    if(!segs.length){ segs.push({start:clamp(startAt,0,TOTAL_MIN-MIN_DUR),dur:Math.min(L,MIN_DUR)}); }
+    var gid = segs.length>1 ? (t.gid||t.id) : null;
+    segs.forEach(function(p,idx){
+      var np=mk(p.start,p.dur,name,color); np.gid=gid; np.fixed=false;
+      if(idx===0 && kids && kids.length) np.children=kids;   // 並行タスクは先頭の区画へ引き継ぐ
+      tasks.push(np); resolveFluidOverlaps(np);
+    });
+  }
+  // 移動の確定：固定が絡めば染み出し、絡まなければ通常の押し合い（tが固定なら流動が周りに避ける）。
+  function placeAndSqueeze(t){
+    t.start = clamp(snap(t.start), 0, TOTAL_MIN - t.dur);
+    if(!t.fixed && overlapsAnyFixed(t)){ seepFluid(t); mergeAdjacent(); return; }
+    resolveFluidOverlaps(t);
+    mergeAdjacent();
+  }
+
+  // 下に伸ばす：固定の壁に達したら頭を止め、あふれを「尾」として壁の先に染み出す（流動の解決はリリース時）。
+  function doResizeBottom(t, rawBottom, g){
+    rawBottom = clamp(snap(rawBottom), t.start+MIN_DUR, TOTAL_MIN);
+    var wall=null;
+    tasks.forEach(function(x){ if(x.fixed && !t.fixed && x.start>t.start && x.start<rawBottom){ if(!wall||x.start<wall.start) wall=x; } });
+    if(wall){
+      t.dur = wall.start - t.start;                         // 頭は壁の手前で止める
+      var gid = t.gid || t.id; t.gid = gid;
+      var we = wall.start+wall.dur, overflow = Math.max(rawBottom - we, MIN_DUR);  // 尾＝壁の先〜指の位置
+      if(!g.tail){ g.tail = mk(we, overflow, t.name, t.color); g.tail.gid=gid; tasks.push(g.tail); }
+      g.tail.start=we; g.tail.dur=overflow; g.tail.gid=gid; g.tail.fixed=false;
+    } else {
+      if(g.tail){ var k=tasks.indexOf(g.tail); if(k>=0) tasks.splice(k,1); g.tail=null; }
+      resizeBottom(t, rawBottom);                           // 壁が無ければ従来どおり
+    }
+  }
+  // 上に伸ばす：上の固定の壁に達したら頭を止め、あふれを尾として壁の先（上）に染み出す。
+  function doResizeTop(t, rawTop, g){
+    var bottom = t.start + t.dur;
+    rawTop = clamp(snap(rawTop), 0, bottom-MIN_DUR);
+    var wall=null;
+    tasks.forEach(function(x){ if(x.fixed && !t.fixed){ var xe=x.start+x.dur; if(xe<=t.start && xe>rawTop){ if(!wall || xe>(wall.start+wall.dur)) wall=x; } } });
+    if(wall){
+      var we = wall.start+wall.dur;
+      t.start = we; t.dur = bottom - we;                    // 頭は壁の下で止める
+      var gid = t.gid || t.id; t.gid = gid;
+      var ts = clamp(rawTop, 0, wall.start-MIN_DUR);          // 尾＝指の位置〜壁の手前
+      if(!g.tail){ g.tail = mk(ts, Math.max(wall.start-ts,MIN_DUR), t.name, t.color); g.tail.gid=gid; tasks.push(g.tail); }
+      g.tail.start=ts; g.tail.dur=Math.max(wall.start-ts, MIN_DUR); g.tail.gid=gid; g.tail.fixed=false;
+    } else {
+      if(g.tail){ var k=tasks.indexOf(g.tail); if(k>=0) tasks.splice(k,1); g.tail=null; }
+      resizeTop(t, rawTop);
+    }
+  }
+  // リサイズ確定：尾が出ていたら、頭と尾それぞれの重なりを解決（流動を押す→ストック）。
+  function finalizeResize(headId, tail){
+    if(tail){ resolveFluidOverlaps(tail); }
+    var hd=findTask(headId); if(hd) resolveFluidOverlaps(hd);
+    mergeAdjacent();
+  }
+
+  // 「同じタスク」とみなす条件：割れた区画(gid一致) または 名前＋色が同じ
+  function sameTask(a,b){ return !!(a.gid && a.gid===b.gid); }   // 同一タスク＝割れた区画(gid)のみ。別々の同名タスクは自動結合しない
+  // 隣り合った「同じタスク」を1本に結合。離れていればそのまま。
+  function mergeAdjacent(){
+    sortTasks();
+    for(var i=0; i<tasks.length-1; ){
+      var a=tasks[i], b=tasks[i+1];
+      if((a.start+a.dur)===b.start && sameTask(a,b)){
+        a.dur = (b.start+b.dur) - a.start;          // くっつけて1本に
+        if(b.gid && !a.gid) a.gid = b.gid;          // 区画情報を引き継ぐ
+        tasks.splice(i+1,1);
+      } else { i++; }
+    }
+    // 区画が1つに戻ったタスクは gid を外して単独に
+    var count={};
+    tasks.forEach(function(t){ if(t.gid) count[t.gid]=(count[t.gid]||0)+1; });
+    tasks.forEach(function(t){ if(t.gid && count[t.gid]<=1) t.gid=null; });
+  }
+
+  // ====== 描画 ======
+  // ポイント：タスク要素は「作り直さず使い回す」。位置・高さの変化をCSSトランジションで
+  //          なめらかに動かす＝隣がスッと縮む“スライム感”。消える時は縮みアニメ。
+  var gridEl, nowEl, nowLabEl;
+  var taskEls = {};   // id -> DOM要素
+  var childEls = {};  // 並行タスク（子）の id -> DOM要素
+
+  function recompute(){
+    hourHeight = scrollEl.clientHeight / viewHours;
+    pxPerMin = hourHeight/60;
+    content.style.height = (TOTAL_MIN*pxPerMin)+'px';
+    buildGrid(true);
+    render();
+  }
+  function y(min){ return min*pxPerMin; }
+
+  // 時間の線・日付の区切り・いまの線。広いので「見えている日付ぶんだけ」描く（仮想化）。
+  var gridFrom=-1, gridTo=-1;
+  function buildGrid(force){
+    var vh=scrollEl.clientHeight;
+    var topMin=scrollEl.scrollTop/pxPerMin, botMin=(scrollEl.scrollTop+vh)/pxPerMin;
+    var fromDay=Math.max(0, Math.floor(topMin/MIN_PER_DAY)-1);
+    var toDay=Math.min(DAYS-1, Math.floor(botMin/MIN_PER_DAY)+1);
+    if(!force && fromDay===gridFrom && toDay===gridTo) return;     // 表示中の日付が変わらなければ何もしない
+    gridFrom=fromDay; gridTo=toDay;
+    if(gridEl) gridEl.remove();
+    gridEl=document.createElement('div');
+    for(var d=fromDay; d<=toDay; d++){
+      var base=d*MIN_PER_DAY;
+      var dl=document.createElement('div'); dl.className='dateline'; dl.style.top=y(base)+'px'; gridEl.appendChild(dl);
+      var dlab=document.createElement('div'); dlab.className='datelabel'+(d===PAST_DAYS?' today':''); dlab.style.top=y(base)+'px'; dlab.textContent=dateLabel(d); gridEl.appendChild(dlab);
+      for(var h=0; h<24; h++){
+        var hm=base+h*60;
+        if(h>0){ var line=document.createElement('div'); line.className='hourline'; line.style.top=y(hm)+'px'; gridEl.appendChild(line); }
+        var lab=document.createElement('div'); lab.className='hourlabel'; lab.style.top=y(hm)+'px'; lab.textContent=(h<10?'0':'')+h+':00'; gridEl.appendChild(lab);
+        var half=document.createElement('div'); half.className='hourline half'; half.style.top=y(hm+30)+'px'; gridEl.appendChild(half);
+      }
+    }
+    nowEl=document.createElement('div'); nowEl.className='nowline'; gridEl.appendChild(nowEl);
+    nowLabEl=document.createElement('div'); nowLabEl.className='nowlabel'; gridEl.appendChild(nowLabEl);
+    content.insertBefore(gridEl, content.firstChild);
+    updateNow();
+  }
+  function updateNow(){
+    if(!nowEl) return;
+    var now=new Date(); var nm=TODAY_OFFSET + now.getHours()*60+now.getMinutes();
+    nowEl.style.top=y(nm)+'px'; nowLabEl.style.top=y(nm)+'px'; nowLabEl.textContent=fmt(nm);
+  }
+
+  function createTaskEl(t){
+    var el=document.createElement('div'); el.className='task spawn'; el.dataset.id=t.id;
+    el.innerHTML =
+      '<div class="movegrip" title="ドラッグで移動"><i></i><i></i><i></i></div>'+
+      '<div class="handle top"><span class="grip"></span></div>'+
+      '<div class="name"></div>'+
+      '<div class="dur"></div>'+
+      '<div class="handle bottom"><span class="grip"></span></div>';
+    return el;
+  }
+  function updateTaskEl(el,t){
+    el.style.setProperty('--tc', t.color);
+    el.style.top = y(t.start)+'px';
+    el.style.height = Math.max(y(t.dur),24)+'px';        // 最小24px＝指でタップできる高さを確保
+    el.classList.toggle('short', t.dur*pxPerMin < 48);   // 低いタスクは取っ手を隠し、本体タップ＋±ボタンで操作
+    el.classList.toggle('lighttask', darkText(t.color));   // 明るい色は黒文字
+    el.classList.toggle('fixedtask', !!t.fixed);           // 固定タスク＝壁の見た目
+    // ドラッグ中の本人だけトランジション無し（指に1:1で追従）。他はトランジションで滑る
+    var active = g && g.id===t.id && (g.type==='move'||g.type==='rbot'||g.type==='rtop');
+    el.classList.toggle('notrans', !!active);
+    el.classList.toggle('lifted', !!(g && g.id===t.id && g.type==='move'));
+    var nmText=(t.fixed?'🔒 ':'')+t.name;
+    var nm=el.querySelector('.name'); if(nm.textContent!==nmText) nm.textContent=nmText;
+    el.querySelector('.dur').textContent=durLabel(t.dur);
+  }
+  function collapseAndRemove(el){
+    el.classList.add('crushed'); el.style.pointerEvents='none';
+    el.style.height='0px'; el.style.opacity='0';     // 縮み＋フェードで“ぷしゅっ”
+    setTimeout(function(){ if(el.parentNode) el.parentNode.removeChild(el); }, 200);
+  }
+
+  // タスクを「差分更新」する＝消えた要素だけ縮みアニメで除去、残りは位置/高さを更新
+  function render(){
+    sortTasks();
+    var seen={};
+    tasks.forEach(function(t){
+      seen[t.id]=true;
+      var el=taskEls[t.id];
+      if(!el){ el=createTaskEl(t); taskEls[t.id]=el; content.appendChild(el); }
+      updateTaskEl(el,t);
+      // 分裂の繋がり：同じgidの相方が上/下にいれば、その辺を破線にして「続き」と示す
+      var cutTop=false, cutBot=false;
+      if(t.gid){ for(var k=0;k<tasks.length;k++){ var o=tasks[k]; if(o!==t && o.gid===t.gid){ if(o.start<t.start)cutTop=true; else cutBot=true; } } }
+      el.classList.toggle('cuttop', cutTop);
+      el.classList.toggle('cutbot', cutBot);
+    });
+    Object.keys(taskEls).forEach(function(id){
+      if(!seen[id]){ collapseAndRemove(taskEls[id]); delete taskEls[id]; }
+    });
+    renderChildren();
+    updateNow();
+    scheduleSave();   // 状態が変わったら少し待ってから自動保存（連続操作は1回にまとめる）
+  }
+  // 並行タスク（子）を右レーンに描画。子は親の先頭にそろい、親を動かすと一緒に動く（押し合いはしない）。
+  function renderChildren(){
+    var para = tasks.some(function(t){ return t.children && t.children.length; });
+    content.classList.toggle('parallelmode', para);   // 並行があるとき本体を細くして右レーンを空ける
+    var seenC={};
+    tasks.forEach(function(p){
+      var kids=(p.children||[]).slice(0,2), n=kids.length;
+      kids.forEach(function(c,i){
+        seenC[c.id]=true;
+        var el=childEls[c.id]; if(!el){ el=createChildEl(c); childEls[c.id]=el; content.appendChild(el); }
+        updateChildEl(el,c,p,i,n);
+      });
+    });
+    Object.keys(childEls).forEach(function(id){ if(!seenC[id]){ var e=childEls[id]; if(e&&e.parentNode)e.parentNode.removeChild(e); delete childEls[id]; } });
+  }
+  function createChildEl(c){ var el=document.createElement('div'); el.className='child'; el.dataset.cid=c.id; el.innerHTML='<div class="cname"></div><div class="cdur"></div>'; return el; }
+  function updateChildEl(el,c,p,i,n){
+    var dur=Math.min(c.dur, p.dur);                    // 親より長くならない
+    el.style.setProperty('--tc', c.color);
+    el.style.top=y(p.start)+'px'; el.style.height=Math.max(y(dur),18)+'px';
+    el.classList.toggle('clight', darkText(c.color));
+    el.style.right=(8 + i*39)+'px'; el.style.width=(n>1?35:74)+'px';  // 1個=レーン全幅／2個=半分ずつ
+    var nm=el.querySelector('.cname'), txt='♪'+c.name; if(nm.textContent!==txt) nm.textContent=txt;
+    el.querySelector('.cdur').textContent=durLabel(dur);
+  }
+  function findChild(cid){ for(var i=0;i<tasks.length;i++){ var kids=tasks[i].children||[]; for(var j=0;j<kids.length;j++){ if(kids[j].id===cid) return {p:tasks[i], c:kids[j]}; } } return null; }
+
+  // 下の棚を描く（タブで「ストック」か「テンプレ」を切替）
+  function renderStock(){ if(trayMode==='tpl') renderTplChips(); else renderStockChips(); updateTrayTabs(); scheduleSave(); }
+  function updateTrayTabs(){
+    var a=document.getElementById('tabStock'), b=document.getElementById('tabTpl');
+    if(a) a.classList.toggle('active', trayMode==='stock');
+    if(b) b.classList.toggle('active', trayMode==='tpl');
+  }
+  // 共通：色付きの札（チップ）を作る
+  function makeChip(name, color, fixed, sub){
+    var c=document.createElement('button'); c.className='chip'+(darkText(color)?' light':''); c.style.setProperty('--cc', color);
+    var nm=document.createElement('span'); nm.textContent=(fixed?'🔒':'')+name;
+    var tt=document.createElement('span'); tt.className='t'; tt.textContent=sub;
+    c.appendChild(nm); c.appendChild(tt);
+    return c;
+  }
+  function renderStockChips(){
+    var wrap=document.getElementById('trayChips'); if(!wrap) return; wrap.innerHTML='';
+    if(!stock.length){ var e=document.createElement('span'); e.className='stock-empty';
+      e.textContent='潰れた／送ったタスクがここに溜まります（タップで戻す）'; wrap.appendChild(e); return; }
+    stock.forEach(function(s){
+      var c=makeChip(s.name, s.color, false, durLabel(s.total)); c.title='タップ＝空きに戻す／上にドラッグ＝置き場所を指定';
+      var x=document.createElement('span'); x.className='chip-x'; x.textContent='✕'; x.title='ストックから消す';
+      x.addEventListener('click', function(ev){ ev.stopPropagation(); pushHistory(); var k=stock.indexOf(s); if(k>=0)stock.splice(k,1); renderStock(); toast('ストックから消した'); });
+      c.appendChild(x);
+      c.addEventListener('pointerdown', function(e){ chipPointerDown(e, {
+        makeTask:function(){ var t=mk(0,s.total,s.name,s.color); tasks.push(t); return t; },
+        tapAction:function(){ placeFromStock(s); },
+        onPlaced:function(){ var k=stock.indexOf(s); if(k>=0)stock.splice(k,1); }
+      }); });
+      wrap.appendChild(c);
+    });
+  }
+  function renderTplChips(){
+    var wrap=document.getElementById('trayChips'); if(!wrap) return; wrap.innerHTML='';
+    if(!templates.length){ var e=document.createElement('span'); e.className='stock-empty'; e.textContent='テンプレがありません'; wrap.appendChild(e); return; }
+    templates.forEach(function(tp){
+      var c=makeChip(tp.name, tp.color, tp.fixed, durLabel(tp.dur)); c.title='タップ＝空きに置く／上にドラッグ＝置き場所を指定（何度でも使える）';
+      var x=document.createElement('span'); x.className='chip-x'; x.textContent='✕'; x.title='テンプレを消す';
+      x.addEventListener('click', function(ev){ ev.stopPropagation(); pushHistory(); var k=templates.indexOf(tp); if(k>=0)templates.splice(k,1); renderStock(); toast('テンプレを消した'); });
+      c.appendChild(x);
+      c.addEventListener('pointerdown', function(e){ chipPointerDown(e, {
+        makeTask:function(){ var t=mk(0,tp.dur,tp.name,tp.color); t.fixed=!!tp.fixed; tasks.push(t); return t; },
+        tapAction:function(){ placeTemplate(tp); },
+        onPlaced:function(){ toast(tp.name+'を置いた'); }
+      }); });
+      wrap.appendChild(c);
+    });
+  }
+  // テンプレからタイムラインの空きに置く（消費されない）
+  function placeTemplate(tp){
+    pushHistory();
+    var dur=tp.dur, from=snap(scrollEl.scrollTop/pxPerMin)+5;
+    var start=findFreeSlot(from,dur); if(start===null) start=findFreeSlot(0,dur);
+    if(start===null){ history.pop(); updateUndo(); toast('置く空きがないよ'); return; }
+    var t=mk(start,dur,tp.name,tp.color); t.fixed=!!tp.fixed; tasks.push(t);
+    mergeAdjacent(); render(); renderStock(); ensureVisible(t.start,t.dur); toast(tp.name+'を置いた');
+  }
+  // ストックから取り出してタイムラインの空きへ置く（入る分だけ切り出し、残りはストックに保持）
+  function placeFromStock(s){
+    pushHistory();
+    var dur=s.total;
+    var from=snap(scrollEl.scrollTop/pxPerMin)+5;
+    var start=findFreeSlot(from,dur); if(start===null) start=findFreeSlot(0,dur);
+    if(start===null){ dur=Math.min(s.total,30); start=findFreeSlot(from,dur); if(start===null) start=findFreeSlot(0,dur); }
+    if(start===null){ history.pop(); updateUndo(); toast('置く空きがないよ'); return; }
+    var t=mk(start,dur,s.name,s.color); tasks.push(t); sortTasks();
+    s.total-=dur; if(s.total<=0){ stock.splice(stock.indexOf(s),1); }
+    mergeAdjacent();                                 // 割れた区画(gid)が隣接すれば結合（同名でも別タスクはくっつかない＝§6-3。結合は編集シートの🔗ボタンで明示的に）
+    render(); renderStock(); ensureVisible(t.start,t.dur);
+  }
+
+  // ====== ポインタ操作（つまみ=移動／端=伸縮／なぞり=スクロール／タップ=編集）======
+  // 長押し判定を撤去。移動は左端の「つまみ」専用にしたので、スクロールと指を取り合わない。
+  var g = null;            // 現在のジェスチャ
+  var MOVE_TOL = 8;        // これ以上動いたら「なぞり＝スクロール」と判断
+
+  function pointerMin(e){
+    var rect = content.getBoundingClientRect();
+    return (e.clientY - rect.top)/pxPerMin;
+  }
+  function findTask(id){ for(var i=0;i<tasks.length;i++) if(tasks[i].id==id) return tasks[i]; return null; }
+
+  content.addEventListener('pointerdown', function(e){
+    var childEl = e.target.closest('.child');
+    if(childEl){ g={type:'ctap', cid:+childEl.dataset.cid, x:e.clientX, y:e.clientY}; return; }  // 並行タスクのタップ
+    var taskEl = e.target.closest('.task'); if(!taskEl) return;  // 空き＝ブラウザのスクロールに任せる
+    var id = +taskEl.dataset.id; var t = findTask(id); if(!t) return;
+    var grip   = e.target.closest('.movegrip');
+    var handle = e.target.closest('.handle');
+
+    if(grip){
+      // 左の「つまみ」→ 即・移動モード（スクロールとは取り合わない）
+      e.preventDefault(); pushHistory();
+      g = { type:'move', id:id, el:taskEl, grab: pointerMin(e)-t.start };
+      taskEl.classList.add('lifted');
+      try{ taskEl.setPointerCapture(e.pointerId); }catch(err){}
+      haptic();
+      return;
+    }
+    if(handle){
+      // 端の取っ手 → 即・伸縮モード
+      e.preventDefault(); pushHistory();
+      g = { type: handle.classList.contains('top')?'rtop':'rbot', id:id, el:taskEl };
+      try{ taskEl.setPointerCapture(e.pointerId); }catch(err){}
+      return;
+    }
+    // 本体 → タップなら編集／なぞればスクロール（pan-yで自動）
+    g = { type:'tap', id:id, x:e.clientX, y:e.clientY };
+  });
+
+  content.addEventListener('pointermove', function(e){
+    if(!g) return;
+    if(g.type==='tap' || g.type==='ctap'){
+      if(Math.abs(e.clientX-g.x)>MOVE_TOL || Math.abs(e.clientY-g.y)>MOVE_TOL){ g=null; } // なぞり＝スクロール
+      return;
+    }
+    if(g.type==='move'){
+      e.preventDefault();
+      var t=findTask(g.id); if(!t){ return; }
+      t.start = clamp(snap(pointerMin(e)-g.grab), 0, TOTAL_MIN-t.dur);
+      render();
+      return;
+    }
+    if(g.type==='rbot'){ e.preventDefault(); var tb=findTask(g.id); if(tb) doResizeBottom(tb, pointerMin(e), g); render(); renderStock(); return; }
+    if(g.type==='rtop'){ e.preventDefault(); var tt=findTask(g.id); if(tt) doResizeTop(tt, pointerMin(e), g); render(); renderStock(); return; }
+  });
+
+  content.addEventListener('pointerup', function(e){
+    if(!g) return;
+    var type=g.type, id=g.id, tail=g.tail, cid=g.cid;
+    if(type==='tap'){ g=null; openSheet(id); return; }
+    if(type==='ctap'){ g=null; var fc=findChild(cid); if(fc) openChildSheet(fc.p, fc.c); return; }
+    g=null;                                   // 先に解除→renderで“着地”がなめらかに（lifted/notrans解除）
+    if(type==='move'){ var t=findTask(id); if(t) placeAndSqueeze(t); }
+    if((type==='rbot'||type==='rtop') && tail){ finalizeResize(id, tail); }  // 染み出しの尾を確定（流動を押す）
+    render(); renderStock();
+  });
+  content.addEventListener('pointercancel', function(){ var was=g; g=null; if(was) render(); });
+
+  // 念のため：移動・伸縮の最中だけブラウザのスクロールを止める（タップ/空きは止めない＝スクロールできる）
+  scrollEl.addEventListener('touchmove', function(e){ if(g && g.type!=='tap'){ e.preventDefault(); } }, {passive:false});
+
+  function haptic(){ if(navigator.vibrate){ try{ navigator.vibrate(12); }catch(e){} } }
+
+  // ====== 編集シート ======
+  var sheet=document.getElementById('sheet'), nameInput=document.getElementById('nameInput'), colorRow=document.getElementById('colorRow');
+  var editingId=null;
+  COLORS.forEach(function(c){
+    var s=document.createElement('div'); s.className='swatch'; s.style.background=c; s.dataset.color=c;
+    s.addEventListener('click',function(){
+      var t=findTask(editingId); if(!t)return; pushHistory(); t.color=c; markSel(c); render();
+    });
+    colorRow.appendChild(s);
+  });
+  function markSel(c){ colorRow.querySelectorAll('.swatch').forEach(function(s){ s.classList.toggle('sel', s.dataset.color===c); }); }
+
+  // ====== 結合（明示アクション）======
+  // 方針：配置では絶対にくっつかない（§6-3）。結合は「編集中タスクに辺がぴったり接した“同名・同種”の隣」が
+  // ある時だけ、ボタンを押した本人の意思で1本にする。自動結合は今まで通り gid（割れた区画）のみ。
+  function adjacentSameName(t){
+    var above=null, below=null;
+    for(var i=0;i<tasks.length;i++){ var o=tasks[i];
+      if(o===t || o.name!==t.name || !!o.fixed!==!!t.fixed) continue;   // 同名かつ同種（固定/流動）だけ対象
+      if(o.start+o.dur===t.start) above=o;                              // 上に密着
+      else if(t.start+t.dur===o.start) below=o;                         // 下に密着
+    }
+    return {above:above, below:below};
+  }
+  function renderMergeButtons(){
+    var row=document.getElementById('mergeRow'); if(!row) return;
+    row.innerHTML='';
+    var t=findTask(editingId); if(!t){ row.style.display='none'; return; }
+    var nb=adjacentSameName(t);
+    if(!nb.above && !nb.below){ row.style.display='none'; return; }
+    row.style.display='';
+    var label=document.createElement('span'); label.className='len-label'; label.textContent='結合'; row.appendChild(label);
+    if(nb.above){ (function(n){ var b=document.createElement('button'); b.className='iconbtn'; b.textContent='🔗 上の「'+t.name+'」と'; b.addEventListener('click',function(){ mergeWith(t,n); }); row.appendChild(b); })(nb.above); }
+    if(nb.below){ (function(n){ var b=document.createElement('button'); b.className='iconbtn'; b.textContent='🔗 下の「'+t.name+'」と'; b.addEventListener('click',function(){ mergeWith(t,n); }); row.appendChild(b); })(nb.below); }
+  }
+  function mergeWith(t, n){
+    if(!t || !n) return;
+    var i=tasks.indexOf(n); if(i<0){ renderMergeButtons(); return; }            // もう無い（押す前に状況が変わった）
+    var touching=(n.start+n.dur===t.start)||(t.start+t.dur===n.start);
+    if(!touching || n.name!==t.name || !!n.fixed!==!!t.fixed){ renderMergeButtons(); return; }  // 条件を満たさない→安全に何もしない
+    pushHistory();
+    var s=Math.min(t.start,n.start), e=Math.max(t.start+t.dur, n.start+n.dur);
+    t.start=s; t.dur=e-s;                                                        // 編集中タスクが相手を吸収
+    if(n.children && n.children.length && (!t.children || !t.children.length)) t.children=n.children.slice(0,2); // 並行は片方だけなら引き継ぐ
+    tasks.splice(i,1);
+    mergeAdjacent();                                                             // gid整理（単独に戻ったgidを外す等）
+    render(); renderStock(); updateLenInputs(); renderMergeButtons();           // シートは開いたまま中身を更新
+    toast('結合しました（↩で戻せます）');
+  }
+
+  function openSheet(id){
+    editingId=id; var t=findTask(id); if(!t)return;
+    nameInput.value=t.name; markSel(t.color); updateLenInputs(); updateTypeBtns(); renderParaChips(); renderMergeButtons(); sheet.classList.add('open');
+  }
+  function updateTypeBtns(){ var t=findTask(editingId); if(!t)return;
+    document.getElementById('typeFluid').classList.toggle('sel-type', !t.fixed);
+    document.getElementById('typeFixed').classList.toggle('sel-type', !!t.fixed); }
+  function setFixed(v){ var t=findTask(editingId); if(!t)return; if(!!t.fixed===v)return;
+    pushHistory(); t.fixed=v; mergeAdjacent(); render(); renderStock(); updateTypeBtns(); renderMergeButtons(); toast(v?'固定（壁）にした':'流動にした'); }
+  document.getElementById('typeFluid').addEventListener('click', function(){ setFixed(false); });
+  document.getElementById('typeFixed').addEventListener('click', function(){ setFixed(true); });
+  function updateLenInputs(){ var t=findTask(editingId); if(!t)return; var H=document.getElementById('lenH'),M=document.getElementById('lenM'); if(H)H.value=Math.floor(t.dur/60); if(M)M.value=t.dur%60; }
+  function applyLen(){
+    var t=findTask(editingId); if(!t)return;
+    var h=parseInt(document.getElementById('lenH').value,10)||0, m=parseInt(document.getElementById('lenM').value,10)||0;
+    var dur=Math.max(MIN_DUR, snap(h*60+m));
+    pushHistory(); resizeBottom(t, t.start+dur);   // 直接の長さに（押し合い＝押し出しはストックへ／壁は手前で止まる）
+    render(); renderStock(); updateLenInputs(); renderMergeButtons();
+  }
+  document.getElementById('lenH').addEventListener('change', applyLen);
+  document.getElementById('lenM').addEventListener('change', applyLen);
+  function nudgeLen(d){ var t=findTask(editingId); if(!t)return; pushHistory(); resizeBottom(t, t.start+t.dur+d); render(); renderStock(); updateLenInputs(); renderMergeButtons(); }
+  document.getElementById('lenMinus').addEventListener('click', function(){ nudgeLen(-5); });
+  document.getElementById('lenPlus').addEventListener('click', function(){ nudgeLen(5); });
+  function closeSheet(){ sheet.classList.remove('open'); editingId=null; }
+  nameInput.addEventListener('input',function(){ var t=findTask(editingId); if(!t)return; t.name=nameInput.value; var el=content.querySelector('.task[data-id="'+editingId+'"] .name'); if(el)el.textContent=t.name; renderMergeButtons(); scheduleSave(); });
+  nameInput.addEventListener('focus',function(){ pushHistory(); });
+  document.getElementById('closeSheet').addEventListener('click',closeSheet);
+  document.getElementById('delBtn').addEventListener('click',function(){
+    var t=findTask(editingId); if(!t)return; pushHistory();
+    tasks.splice(tasks.indexOf(t),1); mergeAdjacent(); closeSheet(); render(); toast("削除しました");
+  });
+  document.getElementById('toStockBtn').addEventListener('click',function(){
+    var t=findTask(editingId); if(!t)return; pushHistory();
+    toStock(t.name, t.color, t.dur);                       // 時間をストックへ（合流）
+    tasks.splice(tasks.indexOf(t),1); mergeAdjacent();
+    closeSheet(); render(); renderStock(); toast("ストックへ送った");
+  });
+  document.getElementById('toTplBtn').addEventListener('click',function(){
+    var t=findTask(editingId); if(!t)return; pushHistory();
+    templates.push({id:uid++, name:t.name, color:t.color, fixed:!!t.fixed, dur:t.dur});  // 今のタスクをテンプレ化
+    renderStock(); toast("テンプレに保存した");
+  });
+
+  // 並行タスク：親シートから追加・一覧（最大2）
+  function renderParaChips(){
+    var t=findTask(editingId); var wrap=document.getElementById('paraChips'); if(!wrap)return; wrap.innerHTML='';
+    var kids=(t&&t.children)||[];
+    kids.forEach(function(c){
+      var s=document.createElement('button'); s.className='para-chip'; s.style.setProperty('--cc',c.color); s.textContent='♪'+c.name;
+      s.addEventListener('click', function(){ openChildSheet(t,c); });
+      wrap.appendChild(s);
+    });
+    document.getElementById('addPara').style.display = kids.length>=2 ? 'none' : '';
+  }
+  document.getElementById('addPara').addEventListener('click', function(){
+    var t=findTask(editingId); if(!t)return; if(!t.children)t.children=[]; if(t.children.length>=2)return;
+    pushHistory();
+    t.children.push({id:uid++, name:'ラジオ', color:COLORS[(t.children.length+4)%COLORS.length], dur:Math.min(20,t.dur)});
+    render(); renderParaChips();
+  });
+
+  // 並行タスクの編集（名前・色・長さ・削除）
+  var editingChild=null;  // {p, c}
+  var cColorRow=document.getElementById('cColorRow');
+  COLORS.forEach(function(col){ var s=document.createElement('div'); s.className='swatch'; s.style.background=col; s.dataset.color=col;
+    s.addEventListener('click', function(){ if(!editingChild)return; pushHistory(); editingChild.c.color=col; cMarkSel(col); render(); }); cColorRow.appendChild(s); });
+  function cMarkSel(col){ cColorRow.querySelectorAll('.swatch').forEach(function(s){ s.classList.toggle('sel', s.dataset.color===col); }); }
+  function cLenSet(){ var d=editingChild.c.dur; document.getElementById('cLenH').value=Math.floor(d/60); document.getElementById('cLenM').value=d%60; }
+  function openChildSheet(p,c){ editingChild={p:p,c:c}; sheet.classList.remove('open'); document.getElementById('cNameInput').value=c.name; cMarkSel(c.color); cLenSet(); document.getElementById('childSheet').classList.add('open'); }
+  function cClose(){ document.getElementById('childSheet').classList.remove('open'); editingChild=null; }
+  document.getElementById('cCloseSheet').addEventListener('click', cClose);
+  document.getElementById('cNameInput').addEventListener('focus', function(){ if(editingChild)pushHistory(); });
+  document.getElementById('cNameInput').addEventListener('input', function(){ if(!editingChild)return; editingChild.c.name=this.value; render(); });
+  function cApplyLen(){ if(!editingChild)return; var h=parseInt(document.getElementById('cLenH').value,10)||0,m=parseInt(document.getElementById('cLenM').value,10)||0; pushHistory(); editingChild.c.dur=Math.max(MIN_DUR, Math.min(snap(h*60+m), editingChild.p.dur)); render(); cLenSet(); }
+  document.getElementById('cLenH').addEventListener('change', cApplyLen);
+  document.getElementById('cLenM').addEventListener('change', cApplyLen);
+  document.getElementById('cLenMinus').addEventListener('click', function(){ if(!editingChild)return; pushHistory(); editingChild.c.dur=Math.max(MIN_DUR, editingChild.c.dur-5); render(); cLenSet(); });
+  document.getElementById('cLenPlus').addEventListener('click', function(){ if(!editingChild)return; pushHistory(); editingChild.c.dur=Math.min(editingChild.p.dur, editingChild.c.dur+5); render(); cLenSet(); });
+  document.getElementById('cDelBtn').addEventListener('click', function(){ if(!editingChild)return; pushHistory(); var arr=editingChild.p.children, i=arr.indexOf(editingChild.c); if(i>=0)arr.splice(i,1); cClose(); render(); });
+
+  // ====== バックアップ（JSON書き出し／取り込み）======
+  // 保存形式は serializeState() の version 付きJSONと共通。書き出し＝それをファイルへ、取り込み＝applyState()で復元。
+  var BACKUP_KEY = 'slime-last-backup', FIRSTRUN_KEY = 'slime-first-run', WEEK_MS = 7*24*60*60*1000;
+  function getLastBackup(){ try{ var v=localStorage.getItem(BACKUP_KEY); return v? +v : 0; }catch(e){ return 0; } }
+  function markBackup(){ try{ localStorage.setItem(BACKUP_KEY, String(Date.now())); }catch(e){} updateBackupStatus(); }
+  function backupAgoText(ms){
+    if(!ms) return 'まだ書き出していません';
+    var d=Math.floor((Date.now()-ms)/86400000);
+    return d<=0 ? '今日 書き出し済み' : d+'日前に書き出し';
+  }
+  function updateBackupStatus(){
+    var el=document.getElementById('backupStatus'); if(!el) return;
+    var last=getLastBackup();
+    el.textContent='前回のバックアップ：'+backupAgoText(last);
+    var overdue=(tasks.length>0) && (!last || (Date.now()-last)>WEEK_MS);   // 一度も or 7日超で注意色
+    el.classList.toggle('overdue', !!overdue);
+  }
+  // 全データを1ファイルのJSONとしてダウンロード（オフラインでも動く＝Blob＋一時リンク方式）
+  function downloadJSON(filename, text){
+    try{
+      var blob=new Blob([text], {type:'application/json'});
+      var url=URL.createObjectURL(blob);
+      var a=document.createElement('a'); a.href=url; a.download=filename;
+      document.body.appendChild(a); a.click();
+      setTimeout(function(){ if(a.parentNode)a.parentNode.removeChild(a); URL.revokeObjectURL(url); }, 0);
+      return true;
+    }catch(e){ return false; }
+  }
+  function exportState(){
+    var n=new Date();
+    var ymd=n.getFullYear()+'-'+String(n.getMonth()+1).padStart(2,'0')+'-'+String(n.getDate()).padStart(2,'0');
+    var text=JSON.stringify(serializeState(), null, 2);   // 人が読める形（インデント付き）＝後で中身も確認できる
+    var ok=downloadJSON('taskslime-backup-'+ymd+'.json', text);
+    // アプリ内ブラウザ（LINE/X/Instagram等）はダウンロードが“無言で失敗”しがち。その時は
+    // 成功扱いにしない＝「書き出し済み」と誤表示せず、週1の促しも止めない（安全側）。
+    var inApp=/Line|FBAN|FBAV|Instagram|Twitter|; ?wv\)/i.test(navigator.userAgent||'');
+    if(ok && !inApp){ markBackup(); toast('書き出しました（'+ymd+'）'); }
+    else if(ok && inApp){ toast('書き出しを試みました。保存できたかご確認を（アプリ内ブラウザだと保存されない場合あり）'); }
+    else toast('書き出しに失敗しました');
+  }
+  // 取り込み：壊れ/別物は弾く→確認→pushHistoryして置き換え（↩で戻せる）
+  function importFromText(text){
+    var data; try{ data=JSON.parse(text); }catch(e){ toast('読み込めませんでした（JSONが壊れています）'); return; }
+    if(!data || typeof data!=='object' || !Array.isArray(data.tasks)){ toast('タスクスライムのバックアップではないようです'); return; }
+    if(!confirm('今のデータを、このバックアップで置き換えます。よろしいですか？（↩で元に戻せます）')) return;
+    pushHistory();
+    if(!applyState(data)){ history.pop(); updateUndo(); toast('取り込みに失敗しました'); return; }
+    closeBackup(); render(); renderStock(); scrollToMin(TODAY_OFFSET + 7*60);
+    // 表示範囲（今日±30日）の外で読み込めなかったタスクがあれば、黙って消さずに知らせる（元ファイルは保管を）
+    if(lastImportDropped > 0){
+      try{ alert(lastImportDropped + '件のタスクは「表示できる範囲（今日の前後30日）」の外だったため画面に出ていません（古い予定です）。\n元のバックアップファイルは消さずに保管してください。'); }catch(e){}
+    }
+    toast('取り込みました（↩で元に戻せます）');
+  }
+  function openBackup(){ sheet.classList.remove('open'); document.getElementById('childSheet').classList.remove('open'); updateBackupStatus(); document.getElementById('backupSheet').classList.add('open'); }
+  function closeBackup(){ document.getElementById('backupSheet').classList.remove('open'); }
+  document.getElementById('backupBtn').addEventListener('click', openBackup);
+  document.getElementById('closeBackup').addEventListener('click', closeBackup);
+  document.getElementById('exportBtn').addEventListener('click', exportState);
+  var importFileEl=document.getElementById('importFile');
+  document.getElementById('importBtn').addEventListener('click', function(){ importFileEl.click(); });
+  importFileEl.addEventListener('change', function(){
+    var f=importFileEl.files && importFileEl.files[0]; if(!f){ return; }
+    var reader=new FileReader();
+    reader.onload=function(){ importFromText(String(reader.result)); importFileEl.value=''; };  // 同じファイルを再選択できるよう空に
+    reader.onerror=function(){ toast('ファイルを読めませんでした'); importFileEl.value=''; };
+    reader.readAsText(f);
+  });
+
+  // ====== ツールバー ======
+  // 空いているすき間を探して、既存タスクを壊さずに置く
+  function findFreeSlot(fromMin, dur){
+    sortTasks();
+    var cur = Math.max(0, snap(fromMin));
+    while(cur + dur <= TOTAL_MIN){
+      var hit = null;
+      for(var i=0;i<tasks.length;i++){
+        var s=tasks[i].start, e=tasks[i].start+tasks[i].dur;
+        if(cur < e && cur+dur > s){ hit = e; break; }   // 重なる → そのタスクの直後へ飛ぶ
+      }
+      if(hit===null) return cur;                          // すき間が見つかった
+      cur = snap(hit);
+    }
+    return null;                                          // 端まで空きなし
+  }
+  function ensureVisible(startMin, durMin){
+    var top=startMin*pxPerMin, bot=(startMin+durMin)*pxPerMin;
+    var vTop=scrollEl.scrollTop, vBot=vTop+scrollEl.clientHeight;
+    if(top < vTop+8) scrollEl.scrollTop = Math.max(0, top-40);
+    else if(bot > vBot-8) scrollEl.scrollTop = bot - scrollEl.clientHeight + 40;
+  }
+  document.getElementById('addBtn').addEventListener('click',function(){
+    pushHistory();
+    var dur = 30, color = COLORS[tasks.length % COLORS.length];
+    var fromMin = snap(scrollEl.scrollTop/pxPerMin) + 5;  // 画面の上のあたりから空きを探す
+    var start = findFreeSlot(fromMin, dur);
+    if(start===null) start = findFreeSlot(0, dur);         // 下に無ければ一日の頭から探す
+    var t;
+    if(start===null){
+      // 一日ほぼ満杯のときだけ：仕方なく画面の上に置いて押し合いで詰める
+      start = clamp(snap(scrollEl.scrollTop/pxPerMin), 0, TOTAL_MIN-dur);
+      t = mk(start, dur, "新しいタスク", color); tasks.push(t); placeAndSqueeze(t);
+    } else {
+      t = mk(start, dur, "新しいタスク", color); tasks.push(t); sortTasks();
+    }
+    render(); ensureVisible(t.start, t.dur); openSheet(t.id);
+  });
+  document.getElementById('undoBtn').addEventListener('click',undo);
+  document.getElementById('zoomSel').addEventListener('change',function(e){
+    var keepTop = scrollEl.scrollTop/pxPerMin;     // 表示位置（分）を保つ
+    viewHours = +e.target.value; recompute();
+    scrollEl.scrollTop = keepTop*pxPerMin;
+  });
+  document.getElementById('hintX').addEventListener('click',function(){ document.getElementById('hint').style.display='none'; setTimeout(recompute,0); });
+  document.getElementById('tabStock').addEventListener('click',function(){ trayMode='stock'; renderStock(); });
+  document.getElementById('tabTpl').addEventListener('click',function(){ trayMode='tpl'; renderStock(); });
+
+
+  // 棚の札を「上に引き上げて」タイムラインの好きな場所に置く（タップ＝空きに自動配置）
+  var chipDrag=null;
+  function chipPointerDown(e, opts){
+    if(e.target.closest('.chip-x')) return;          // ✕は削除なので無視
+    chipDrag = { x:e.clientX, y:e.clientY, opts:opts, task:null };
+  }
+  document.addEventListener('pointermove', function(e){
+    if(!chipDrag) return;
+    if(!chipDrag.task){
+      var dx=e.clientX-chipDrag.x, dy=e.clientY-chipDrag.y;
+      if(Math.abs(dx)>8 && Math.abs(dx)>Math.abs(dy)){ chipDrag=null; return; }   // 横ドラッグ＝棚スクロールに譲る
+      if(!(dy < -8 && Math.abs(dy)>=Math.abs(dx))) return;                        // 上に引き上げたら配置開始
+      pushHistory();
+      chipDrag.task = chipDrag.opts.makeTask();
+      if(!chipDrag.task){ chipDrag=null; return; }
+    }
+    e.preventDefault();
+    var rect=content.getBoundingClientRect();
+    var min=(e.clientY-rect.top)/pxPerMin;
+    var t=chipDrag.task;
+    t.start = clamp(snap(min - t.dur/2), 0, TOTAL_MIN - t.dur);   // 指の位置を中心に
+    render();
+    var el=content.querySelector('.task[data-id="'+t.id+'"]'); if(el) el.classList.add('lifted');
+  }, {passive:false});
+  document.addEventListener('pointerup', function(){
+    if(!chipDrag) return;
+    var cd=chipDrag; chipDrag=null;
+    if(cd.task){ placeAndSqueeze(cd.task); cd.opts.onPlaced && cd.opts.onPlaced(); render(); renderStock(); }
+    else { cd.opts.tapAction && cd.opts.tapAction(); }   // 動かなければタップ＝空きに自動配置
+  });
+  document.addEventListener('pointercancel', function(){ chipDrag=null; });
+
+  // テーマ
+  var themeBtn=document.getElementById('themeBtn');
+  function applyTheme(t){ document.documentElement.setAttribute('data-theme',t); themeBtn.textContent = t==='dark'?'☀️':'🌙'; }
+  var savedT=null; try{ savedT=localStorage.getItem('slime-theme'); }catch(e){}
+  if(!savedT){ savedT=(window.matchMedia&&matchMedia('(prefers-color-scheme:dark)').matches)?'dark':'light'; }
+  applyTheme(savedT);
+  themeBtn.addEventListener('click',function(){ var c=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark'; applyTheme(c); try{localStorage.setItem('slime-theme',c);}catch(e){} render(); });
+
+  // トースト
+  var toastEl=document.getElementById('toast'), toastTimer=null;
+  function toast(msg){ toastEl.textContent=msg; toastEl.classList.add('show'); clearTimeout(toastTimer); toastTimer=setTimeout(function(){ toastEl.classList.remove('show'); },1400); }
+
+  // ====== 日付ジャンプ ======
+  function isoDate(dt){ return dt.getFullYear()+'-'+String(dt.getMonth()+1).padStart(2,'0')+'-'+String(dt.getDate()).padStart(2,'0'); }
+  function scrollToMin(m){ scrollEl.scrollTop = Math.max(0, y(m) - scrollEl.clientHeight*0.12); buildGrid(true); }
+  document.getElementById('todayBtn').addEventListener('click', function(){ scrollToMin(TODAY_OFFSET + 7*60); });
+  var dj=document.getElementById('dateJump'); dj.value=isoDate(_today); dj.min=isoDate(BASE_DATE); dj.max=isoDate(dayDate(DAYS-1));
+  dj.addEventListener('change', function(){ var v=dj.value; if(!v)return; var p=v.split('-'); var sel=new Date(+p[0],+p[1]-1,+p[2]); var d=Math.round((sel-BASE_DATE)/86400000); d=clamp(d,0,DAYS-1); scrollToMin(d*MIN_PER_DAY + 7*60); });
+
+  // ====== 起動 ======
+  window.addEventListener('resize', function(){ var keep=scrollEl.scrollTop/pxPerMin; recompute(); scrollEl.scrollTop=keep*pxPerMin; });
+  scrollEl.addEventListener('scroll', function(){ buildGrid(false); });   // スクロールで見えてる日付の目盛りを用意
+  var _restored = loadState();        // 保存データがあれば復元（無ければ既定のサンプルのまま）
+  recompute();
+  renderStock();
+  updateUndo();
+  scrollToMin(TODAY_OFFSET + 7*60);   // 起動時は今日の朝を表示
+  if(_restored) toast('前回の状態を復元しました');
+  persistReady = true;                // ここから先（＝ユーザー操作）でだけ自動保存を許可する
+  // タブを閉じる/アプリを背面に回す瞬間に、保留中の保存を取りこぼさず書き出す
+  // （スマホ/PWAでは pagehide と visibilitychange が最も確実な“終了の合図”）。
+  window.addEventListener('pagehide', flushSave);
+  document.addEventListener('visibilitychange', function(){ if(document.visibilityState==='hidden') flushSave(); });
+  // 起動時のやさしい案内（1回だけ）
+  try{
+    var _now=Date.now(), _fr=localStorage.getItem(FIRSTRUN_KEY), _wasFirst=!_fr;
+    if(_wasFirst){ localStorage.setItem(FIRSTRUN_KEY, String(_now)); _fr=String(_now); }
+    if(_wasFirst && !_restored){
+      // 初回かつ保存データ無し：別端末/別URL(PWA)から来た人の「データ消えた？」を防ぐ案内
+      setTimeout(function(){ toast('以前使っていたデータは 💾→取り込み で復元できます'); }, 1800);
+    } else if(tasks.length>0 && (_now-(+_fr))>WEEK_MS && (_now-getLastBackup())>WEEK_MS){
+      setTimeout(function(){ toast('そろそろバックアップを（💾から書き出し）'); }, 1600); // 週1のやさしい促し
+    }
+  }catch(e){}
+  setInterval(function(){ updateNow(); }, 30000);  // いまの線の更新
+
+})();
+</script>
+<script>
+  /* PWA: Service Worker 登録（https/localhost でのみ動く。file:// では失敗しても無害） */
+  if('serviceWorker' in navigator){
+    window.addEventListener('load', function(){ navigator.serviceWorker.register('sw.js').catch(function(){}); });
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "タスクスライム",
+  "short_name": "タスクスライム",
+  "description": "時間のスライムで予定を何度でも組み直す、自分用タイムブロッキング。",
+  "lang": "ja",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#faf9f7",
+  "theme_color": "#cc785c",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
