@@ -492,6 +492,7 @@ select.iconbtn{padding:.4em .5em}
       if(b.fixed){ if(boundary > b.start){ t.dur = b.start - t.start; } break; }  // 固定の壁＝越えない（手前で止まる）
       if(sameTask(t,b) && boundary >= b.start){                // 同じタスクに達した → 結合（吸収）
         var edge = Math.max(boundary, bBottom);                // 相方の外端まで取り込む
+        if(b.children && b.children.length){ t.children = (t.children||[]).concat(b.children).slice(0,2); } // 両方の並行を保持（上限2）
         tasks.splice(j,1); t.dur = edge - t.start; boundary = edge; continue;
       }
       if(boundary <= b.start) break;                           // 空きに到達 → 終了
@@ -519,6 +520,7 @@ select.iconbtn{padding:.4em .5em}
       if(sameTask(t,a) && boundary <= aBottom){                 // 同じタスクに達した → 結合（吸収）
         var curBottom = t.start + t.dur;
         var edge = Math.min(boundary, a.start);                 // 相方の外端まで取り込む
+        if(a.children && a.children.length){ t.children = (t.children||[]).concat(a.children).slice(0,2); } // 両方の並行を保持（上限2）
         tasks.splice(j,1); j--; t.start = edge; t.dur = curBottom - edge; boundary = edge; continue;
       }
       if(boundary >= aBottom) break;                            // 空きに到達 → 終了
@@ -629,7 +631,9 @@ select.iconbtn{padding:.4em .5em}
   }
 
   // 「同じタスク」とみなす条件：割れた区画(gid一致) または 名前＋色が同じ
-  function sameTask(a,b){ return !!(a.gid && a.gid===b.gid); }   // 同一タスク＝割れた区画(gid)のみ。別々の同名タスクは自動結合しない
+  // 「同じタスク」とみなす条件：割れた区画(gid一致) または 名前＋種類(固定/流動)が同じ。
+  // → 同名タスクは隣接すると自動で1本に結合する（gid限定は撤廃・2026-06-23 本人要望）。
+  function sameTask(a,b){ return !!((a.gid && a.gid===b.gid) || (a.name===b.name && !!a.fixed===!!b.fixed)); }
   // 隣り合った「同じタスク」を1本に結合。離れていればそのまま。
   function mergeAdjacent(){
     sortTasks();
@@ -638,6 +642,7 @@ select.iconbtn{padding:.4em .5em}
       if((a.start+a.dur)===b.start && sameTask(a,b)){
         a.dur = (b.start+b.dur) - a.start;          // くっつけて1本に
         if(b.gid && !a.gid) a.gid = b.gid;          // 区画情報を引き継ぐ
+        if(b.children && b.children.length){ a.children = (a.children||[]).concat(b.children).slice(0,2); } // 両方の並行を保持（上限2）
         tasks.splice(i+1,1);
       } else { i++; }
     }
@@ -858,7 +863,32 @@ select.iconbtn{padding:.4em .5em}
   }
   function findTask(id){ for(var i=0;i<tasks.length;i++) if(tasks[i].id==id) return tasks[i]; return null; }
 
+  // ====== 移動中の端っこ自動スクロール ======
+  // タスクを「つまみ」で持ったまま画面の上端/下端に近づけると、その方向へスクロールし続ける。
+  // ＝持ったまま6時間後など、画面外まで運べる。指を端に留めている間ずっと動く（指が止まっていても）。
+  var autoScrollTimer = null;
+  function autoScrollStep(){
+    if(!g || g.type!=='move'){ stopAutoScroll(); return; }   // 移動モードでなければ止める
+    var rect = scrollEl.getBoundingClientRect();
+    var y = g.clientY, EDGE = 72, MAXV = 14, v = 0;          // 端から72px以内で発動・最大14px/回(約16ms毎)
+    if(y < rect.top + EDGE)        v = -MAXV * Math.min(1, (rect.top + EDGE - y) / EDGE); // 上端→上へ
+    else if(y > rect.bottom - EDGE) v =  MAXV * Math.min(1, (y - (rect.bottom - EDGE)) / EDGE); // 下端→下へ
+    if(v){
+      var max = scrollEl.scrollHeight - scrollEl.clientHeight;
+      var nt = clamp(scrollEl.scrollTop + v, 0, max);
+      if(nt !== scrollEl.scrollTop){
+        scrollEl.scrollTop = nt;                              // スクロール（scrollイベントで目盛りも追従）
+        var t = findTask(g.id);                               // 指の位置は同じでも、スクロールで指す時刻が変わる→タスクが付いてくる
+        if(t){ t.start = clamp(snap(pointerMin({clientY:y}) - g.grab), 0, TOTAL_MIN - t.dur); render(); }
+      }
+    }
+  }
+  // setInterval を使う（requestAnimationFrameは“描画していない時”に止まる環境があるため、ドラッグ中は確実に動くこちらに）
+  function startAutoScroll(){ if(autoScrollTimer==null) autoScrollTimer = setInterval(autoScrollStep, 16); }
+  function stopAutoScroll(){ if(autoScrollTimer!=null){ clearInterval(autoScrollTimer); autoScrollTimer=null; } }
+
   content.addEventListener('pointerdown', function(e){
+    if(g && (g.type==='move'||g.type==='rbot'||g.type==='rtop')) return;  // 移動/伸縮の最中は2本目のタッチを無視（誤確定・履歴二重を防ぐ）
     var childEl = e.target.closest('.child');
     if(childEl){ g={type:'ctap', cid:+childEl.dataset.cid, x:e.clientX, y:e.clientY}; return; }  // 並行タスクのタップ
     var taskEl = e.target.closest('.task'); if(!taskEl) return;  // 空き＝ブラウザのスクロールに任せる
@@ -869,10 +899,11 @@ select.iconbtn{padding:.4em .5em}
     if(grip){
       // 左の「つまみ」→ 即・移動モード（スクロールとは取り合わない）
       e.preventDefault(); pushHistory();
-      g = { type:'move', id:id, el:taskEl, grab: pointerMin(e)-t.start };
+      g = { type:'move', id:id, el:taskEl, grab: pointerMin(e)-t.start, clientY:e.clientY };
       taskEl.classList.add('lifted');
       try{ taskEl.setPointerCapture(e.pointerId); }catch(err){}
       haptic();
+      startAutoScroll();                      // 端まで持っていくと自動スクロール（持ったまま遠くへ運べる）
       return;
     }
     if(handle){
@@ -894,6 +925,7 @@ select.iconbtn{padding:.4em .5em}
     }
     if(g.type==='move'){
       e.preventDefault();
+      g.clientY = e.clientY;                 // 自動スクロール判定に使う、いまの指の縦位置
       var t=findTask(g.id); if(!t){ return; }
       t.start = clamp(snap(pointerMin(e)-g.grab), 0, TOTAL_MIN-t.dur);
       render();
@@ -909,11 +941,12 @@ select.iconbtn{padding:.4em .5em}
     if(type==='tap'){ g=null; openSheet(id); return; }
     if(type==='ctap'){ g=null; var fc=findChild(cid); if(fc) openChildSheet(fc.p, fc.c); return; }
     g=null;                                   // 先に解除→renderで“着地”がなめらかに（lifted/notrans解除）
+    stopAutoScroll();
     if(type==='move'){ var t=findTask(id); if(t) placeAndSqueeze(t); }
     if((type==='rbot'||type==='rtop') && tail){ finalizeResize(id, tail); }  // 染み出しの尾を確定（流動を押す）
     render(); renderStock();
   });
-  content.addEventListener('pointercancel', function(){ var was=g; g=null; if(was) render(); });
+  content.addEventListener('pointercancel', function(){ var was=g; g=null; stopAutoScroll(); if(was) render(); });
 
   // 念のため：移動・伸縮の最中だけブラウザのスクロールを止める（タップ/空きは止めない＝スクロールできる）
   scrollEl.addEventListener('touchmove', function(e){ if(g && g.type!=='tap'){ e.preventDefault(); } }, {passive:false});
@@ -963,7 +996,7 @@ select.iconbtn{padding:.4em .5em}
     pushHistory();
     var s=Math.min(t.start,n.start), e=Math.max(t.start+t.dur, n.start+n.dur);
     t.start=s; t.dur=e-s;                                                        // 編集中タスクが相手を吸収
-    if(n.children && n.children.length && (!t.children || !t.children.length)) t.children=n.children.slice(0,2); // 並行は片方だけなら引き継ぐ
+    if(n.children && n.children.length){ t.children=(t.children||[]).concat(n.children).slice(0,2); } // 両方の並行を保持（上限2）
     tasks.splice(i,1);
     mergeAdjacent();                                                             // gid整理（単独に戻ったgidを外す等）
     render(); renderStock(); updateLenInputs(); renderMergeButtons();           // シートは開いたまま中身を更新
