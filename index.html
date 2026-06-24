@@ -1266,7 +1266,19 @@ select.iconbtn{padding:.4em .5em}
   // タブを閉じる/アプリを背面に回す瞬間に、保留中の保存を取りこぼさず書き出す
   // （スマホ/PWAでは pagehide と visibilitychange が最も確実な“終了の合図”）。
   window.addEventListener('pagehide', flushSave);
-  document.addEventListener('visibilitychange', function(){ if(document.visibilityState==='hidden') flushSave(); });
+  // ★日付ロールオーバー対策★ 開きっぱなし/PWA常駐で日をまたぐと、起動時に決めた“今日”(BASE_DATE)が
+  // 古いままになり、タイムライン全体（日付ラベル・今の線）が1日ずれて「タスクが今日に移動した」ように見える。
+  // データは実時刻(epoch分)で保存済みなので、日付が変わったら reload すれば新しい今日に正しく並び直す（操作中だけ避ける）。
+  function checkDayRollover(){
+    var n=new Date();
+    if(n.getDate()===_today.getDate() && n.getMonth()===_today.getMonth() && n.getFullYear()===_today.getFullYear()) return;
+    if(g || chipDrag) return;          // 移動/配置の最中は次の機会に
+    flushSave(); try{ location.reload(); }catch(e){}
+  }
+  document.addEventListener('visibilitychange', function(){
+    if(document.visibilityState==='hidden') flushSave();
+    else checkDayRollover();           // 別の日に再表示したら作り直す（日付ずれ防止）
+  });
   // 起動時のやさしい案内（1回だけ）
   try{
     var _now=Date.now(), _fr=localStorage.getItem(FIRSTRUN_KEY), _wasFirst=!_fr;
@@ -1278,7 +1290,7 @@ select.iconbtn{padding:.4em .5em}
       setTimeout(function(){ toast('そろそろバックアップを（💾から書き出し）'); }, 1600); // 週1のやさしい促し
     }
   }catch(e){}
-  setInterval(function(){ updateNow(); }, 30000);  // いまの線の更新
+  setInterval(function(){ updateNow(); checkDayRollover(); }, 30000);  // いまの線の更新＋日付が変わってないか確認
 
 })();
 </script>
